@@ -8,6 +8,10 @@ Eyy (x_min), the rupture tip (x_tip) and the zeroing point / fit end for Exy
 (x_max).  ``Fit`` adjusts Gc and Xc by L-BFGS-B over the tip..max window.
 Results are saved under ``event['czm_parms']`` as a dict.
 
+With the Filter on, the parameters are fitted to the Savitzky-Golay filtered
+trace and saved with ``filter_window``; reopening them turns the Filter on
+again at that window.
+
 Each sensor of a stress record is fitted on its own: the rupture reaches
 every gauge at a different time, so its lines, parameters and ticked
 components are its own.  Switching the gauge box keeps the sensor left
@@ -41,8 +45,10 @@ the background window.  The model's sigma_xy is zero at the residual level
 behind the front, which the record does not give, so it is shifted to match
 the measured trace best over the fit window.  The line under the parameters
 gives the misfit over the fit window.  ``Auto`` gives a starting point: it
-takes ``Cf`` from the saved arrivals or from the fronts at the record's
-sensors (kept below the Rayleigh speed), places the lines on the selected
+takes ``Cf`` from the saved arrivals, as the local speed where the
+sensor sits (its two neighbours' distance over the difference of their
+arrivals; ``Cf_source`` says which), else from the line Pick Arrivals fitted
+or from the fronts at the record's sensors (kept to the chosen model's range), places the lines on the selected
 sensor's front, derives Xc and Gc from the duration and size of the drop,
 and runs the fit; on a sensor without a clear front it changes nothing.
 The front is the largest drop of sigma_xy over 50 us.
@@ -184,6 +190,7 @@ class CZMFitterView(EventView):
         self.medium_source = "default"  # 'default' (the class constants) or 'experiment' (analysis['medium'])
         self._opened = False            # True once the first event is shown: later events keep the channel in use
         self.sensor_states = {}         # stress records: {sensor: its parameters and lines}, of every sensor but the one shown
+        self.cf_source = ""             # where Auto took Cf from (saved as Cf_source)
         self.shown_sensor = ""          # the sensor whose state the window holds
         self.x_lim_min, self.x_lim_max = -0.1, 0.1
         self.line_positions = []
@@ -400,6 +407,7 @@ class CZMFitterView(EventView):
             self.auto_button.pack_forget()
         self.x_base = None
         self.auto_note = ""
+        self.cf_source = ""
         self.hint_var.set(STRESS_HINT if self.stress_mode else "")
         self.result_var.set("")
         if self.stress_mode and not self._opened:            # the experiment's default; later events keep the choice
@@ -467,6 +475,11 @@ class CZMFitterView(EventView):
         saved = saved.decode() if isinstance(saved, bytes) else saved
         if self.stress_mode and saved in MODELS:
             self.model_var.set(saved)
+        source = params.get('Cf_source', "")
+        self.cf_source = source.decode() if isinstance(source, bytes) else str(source)
+        if params.get('filter_window') is not None:          # fitted to the filtered trace: show it so again
+            self.filter_window.set(int(params['filter_window']))
+            self.set_filtering(True)
 
     def saved_sensor_states(self, params) -> dict:
         """``{sensor: parameter dict}`` of every sensor the saved parameters
@@ -505,6 +518,7 @@ class CZMFitterView(EventView):
                 self.y.set(distance)
             for var in self.fit_vars.values():
                 var.set(True)
+            self.cf_source = ""
         self.set_lines(self.line_positions)
         self.axs[0].set_xlim(self.x_lim_min, self.x_lim_max)
         self.auto_note = ""
@@ -784,12 +798,16 @@ class CZMFitterView(EventView):
 
     # --------------------------------------------------------------- filter
     def toggle_filter(self):
-        self.filtering = not self.filtering
+        self.set_filtering(not self.filtering)
+        self.update_plot()
+
+    def set_filtering(self, on: bool) -> None:
+        """Filter the traces (Savitzky-Golay over the Filter Window) or not; the button says which."""
+        self.filtering = bool(on)
         if self.filtering:
             self.filter_button.config(text="Filter On", relief="sunken")
         else:
             self.filter_button.config(text="Filter Off", relief="raised")
-        self.update_plot()
 
     def validate_filter_window(self, value):
         """Validate that the filter window value is an odd integer."""
@@ -1312,20 +1330,57 @@ class CZMFitterView(EventView):
                 k += 0.5 * (below - above) / (below - 2 * peak + above)
         return (k - reach + shift) / fs
 
+    def local_rupture_speed(self) -> tuple | None:
+        """``(speed m/s, its source)``: the rupture speed where the selected
+        sensor sits, from the arrival times Pick Arrivals saved for the
+        sensors' sigma_xy channels: the two neighbours' distance over the
+        difference of their arrivals (a sensor at either end of the line: it
+        and its one neighbour).  None without saved arrivals at the sensor and
+        a neighbour, or with the two arriving together."""
+        if not self.stress_mode:
+            return None
+        arrivals = read_arrivals(self.strain_block(self.event), self.event)
+        if "arrival_time" not in arrivals or "locations" not in arrivals:
+            return None
+        times = np.asarray(arrivals["arrival_time"], dtype=float).ravel()
+        places = np.asarray(arrivals["locations"], dtype=float).ravel()
+        enabled = np.asarray(arrivals.get("enabled_channels", np.ones(times.size)), dtype=bool).ravel()
+        points = {name: (places[ch], times[ch]) for name, ch in self.sensors().items()
+                  if ch < min(times.size, places.size, enabled.size) and enabled[ch]
+                  and np.isfinite(times[ch]) and np.isfinite(places[ch]) and self.channel_valid(ch)}
+        sensor = self.selected_sensor()
+        if sensor not in points:
+            return None
+        order = sorted(points, key=lambda name: points[name][0])
+        i = order.index(sensor)
+        first, last = order[max(i - 1, 0)], order[min(i + 1, len(order) - 1)]
+        (xa, ta), (xb, tb) = points[first], points[last]
+        if first == last or xa == xb or tb == ta:
+            return None
+        return abs((xb - xa) * 1e-3 / (tb - ta)), f"the arrivals at {first} and {last}"   # locations in mm
+
     def estimate_rupture_speed(self) -> float | None:
-        """Rupture speed (m/s, positive) for ``Auto``: the one Pick Arrivals
-        saved with the record; else the median, over pairs of sensors of the
+        """Rupture speed (m/s, positive) for ``Auto``: the local one at the
+        selected sensor (:meth:`local_rupture_speed`); else the one Pick
+        Arrivals saved with the record; else the median, over pairs of sensors of the
         same kind (``shear_1`` and ``shear_3``, not a shear gauge and a
         rosette, whose traces differ) whose sigma_xy is valid and shows a clear
         front, of their distance over their :meth:`front_delay` (looked for
         around the difference of their :meth:`arrival` times); else the
         median slope between the :meth:`arrival` times of all the sensors and
         their positions.  None when fewer than two sensor positions are left."""
+        local = self.local_rupture_speed()
+        if local is not None:
+            self.cf_source = local[1]
+            return float(local[0])
         block = self.strain_block(self.event)
         try:
-            return float(abs(read_arrivals(block, self.event)["rupture_speed"]))
+            speed = float(abs(read_arrivals(block, self.event)["rupture_speed"]))
+            self.cf_source = "Pick Arrivals' line"
+            return speed
         except (KeyError, TypeError, ValueError):
             pass
+        self.cf_source = "the fronts"
         positions = block.get("positions") if isinstance(block, dict) else None
         sensors = self.sensors()
         if not isinstance(positions, dict) or len(sensors) < 2:
@@ -1534,7 +1589,7 @@ class CZMFitterView(EventView):
         if not speed:
             self.auto_note = "Auto: no rupture speed to take" + (f"; {why}" if why else "; Cf left as it was")
         else:
-            self.auto_note = f"Auto: the fronts give {speed:.0f} m/s" + (f"; {why}" if why else "")
+            self.auto_note = f"Auto: {self.cf_source} give {speed:.0f} m/s" + (f"; {why}" if why else "")
         self.Cf.set(float(Cf))
         if rise is not None:
             return self.auto_fit_above_background(rise, Cf)
@@ -1576,6 +1631,8 @@ class CZMFitterView(EventView):
         results = self.fit_parameters_dict(x0, x1, x2)
         if self.stress_mode or self.medium_source == "experiment":
             results.update(self.fit_context())
+        if self.filtering:                                 # the trace was fitted filtered: reopening filters it again
+            results["filter_window"] = int(self._filter_window_length())
         return results
 
     def fit_context(self) -> dict:
@@ -1600,6 +1657,8 @@ class CZMFitterView(EventView):
             context["model_choice"] = self.model_choice()
         if self.stress_mode and self.fit_components():
             context["fit_components"] = self.fit_components()
+        if self.cf_source:
+            context["Cf_source"] = self.cf_source
         regime = rupture_regime(self.Cf.get(), self.C_s, self.C_d)
         if regime:
             context["model"] = regime

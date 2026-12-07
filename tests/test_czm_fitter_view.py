@@ -1060,3 +1060,55 @@ def test_each_sensor_is_fitted_on_its_own(app_with_strain, app_from_file, tmp_pa
         assert v.Gc.get() == 7.0                     # nothing saved for it: starts from the sensor shown
     finally:
         v.on_close()
+
+
+def test_auto_takes_the_local_speed_from_the_saved_arrivals(app_with_strain):
+    event = app_with_strain.data_manager.get_data("runs/[0]/events/[2]")
+    moving_front_record(app_with_strain, event, speed=200.0, saved_speed=-350.0)
+    t0 = float(event["event_time"])
+    # arrivals at 100, 200 and 300 mm: 0.5 ms apart, then 0.25 ms (200 m/s, then 400 m/s)
+    event["waveform"]["elsys"]["arrivals"] = {"version": 1, "rupture_speed": -350.0,
+                                              "arrival_time": [t0 - 5e-4, t0, t0 + 2.5e-4],
+                                              "locations": [100.0, 200.0, 300.0], "enabled_channels": [1, 1, 1]}
+    v = CZMFitterView(app_with_strain, 0, 2)
+    try:
+        expect = {"shear_1": (200.0, "shear_1 and shear_2"),            # an end: it and its one neighbour
+                  "shear_2": (200e-3 / 7.5e-4, "shear_1 and shear_3"),  # the middle: its two neighbours
+                  "shear_3": (400.0, "shear_2 and shear_3")}
+        for sensor, (speed, pair) in expect.items():
+            v.gauge_combobox.set(sensor)
+            v.update_plot()
+            local = v.local_rupture_speed()
+            assert local[0] == pytest.approx(speed) and local[1] == f"the arrivals at {pair}"
+            assert v.estimate_rupture_speed() == pytest.approx(speed)    # before the line Pick Arrivals fitted
+        v.auto_fit()
+        assert v.Cf.get() == pytest.approx(400.0) and "the arrivals at shear_2 and shear_3 give 400 m/s" in v.auto_note
+        v.save_parameters()
+        assert event["czm_parms"]["Cf_source"] == "the arrivals at shear_2 and shear_3"
+        # without arrival times at the sensors: the line Pick Arrivals fitted, as before
+        del event["waveform"]["elsys"]["arrivals"]["arrival_time"]
+        assert v.local_rupture_speed() is None and v.estimate_rupture_speed() == pytest.approx(350.0)
+        assert v.cf_source == "Pick Arrivals' line"
+    finally:
+        v.on_close()
+
+
+def test_a_fit_to_the_filtered_trace_reopens_filtered(app_with_strain):
+    event = app_with_strain.data_manager.get_data("runs/[0]/events/[2]")
+    add_stress_record(app_with_strain, event)
+    v = CZMFitterView(app_with_strain, 0, 2)
+    try:
+        assert not v.filtering
+        v.save_parameters()
+        assert "filter_window" not in event["czm_parms"]            # unfiltered: nothing said
+        v.filter_window.set(31)
+        v.toggle_filter()
+        v.save_parameters()
+        assert event["czm_parms"]["filter_window"] == 31
+    finally:
+        v.on_close()
+    again = CZMFitterView(app_with_strain, 0, 2)
+    try:
+        assert again.filtering and again.filter_window.get() == 31 and again.filter_button["text"] == "Filter On"
+    finally:
+        again.on_close()
