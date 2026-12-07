@@ -410,7 +410,8 @@ def test_rosette_components_are_fitted_together(app_with_strain):
         v.save_parameters()
         saved = event["czm_parms"]
         assert set(saved) == EXPECTED_KEYS | {"channel", "sensor", "unit", "E", "nu", "C_s", "C_d", "tau_p",
-                                              "fit_components", "x_base", "model", "reference", "model_choice"}
+                                              "fit_components", "x_base", "model", "reference", "model_choice",
+                                              "sensors"}
         assert saved["model"] == "sub-Rayleigh" and saved["reference"] == "fit end"
         assert saved["sensor"] == "rosette_1" and saved["channel"] == "rosette_1_sigma_xy"
         assert saved["unit"] == "MPa" and saved["strain_gauge"] == 2
@@ -1005,5 +1006,57 @@ def test_model_box_keeps_cf_in_the_chosen_models_range(app_with_strain):
         assert v.model_var.get() == "supershear" and medium["C_s"] < v.Cf.get() < medium["C_d"]
         v.set_event(1)                                                       # a record in volts has no such choice
         assert v.model_choice() == "auto" and not v.fit_frame.winfo_manager()
+    finally:
+        v.on_close()
+
+
+def test_each_sensor_is_fitted_on_its_own(app_with_strain, app_from_file, tmp_path):
+    event = app_with_strain.data_manager.get_data("runs/[0]/events/[2]")
+    add_stress_record(app_with_strain, event)
+
+    def show(v, sensor):
+        v.gauge_combobox.set(sensor)
+        v.update_plot()
+
+    v = CZMFitterView(app_with_strain, 0, 2)
+    try:
+        assert v.gauge_combobox.get() == "shear_1"
+        v.set_lines([-1.2e-3, 0.1e-3, 0.8e-3]), v.Gc.set(2.0), v.Xc.set(3e-3), v.Cf.set(900.0)
+        show(v, "rosette_1")                         # a fresh sensor starts from the one shown, every component ticked
+        assert v.strain_gauge.get() == 2 and v.Gc.get() == 2.0 and v.fit_components() == ["xy", "xx", "yy"]
+        assert positions(v) == pytest.approx([-1.2e-3, 0.1e-3, 0.8e-3])
+        v.set_lines([-0.5e-3, 0.4e-3, 1.5e-3]), v.Gc.set(7.0), v.Xc.set(5e-3), v.Cf.set(1100.0)
+        v.fit_vars["xx"].set(False), v.fit_vars["yy"].set(False)
+        assert v.fit_components() == ["xy"]
+        show(v, "shear_1")                           # each sensor comes back as it was left
+        assert (v.Gc.get(), v.Xc.get(), v.Cf.get()) == (2.0, 3e-3, 900.0)
+        assert positions(v) == pytest.approx([-1.2e-3, 0.1e-3, 0.8e-3]) and v.strain_gauge.get() == 1
+        show(v, "rosette_1")
+        assert (v.Gc.get(), v.Xc.get(), v.Cf.get()) == (7.0, 5e-3, 1100.0)
+        assert positions(v) == pytest.approx([-0.5e-3, 0.4e-3, 1.5e-3]) and v.fit_components() == ["xy"]
+        v.save_parameters()                          # Save writes every sensor; the top level is the one shown
+        saved = event["czm_parms"]
+        assert saved["sensor"] == "rosette_1" and saved["Gc"] == 7.0 and set(saved["sensors"]) == {"shear_1", "rosette_1"}
+        assert saved["sensors"]["shear_1"]["Gc"] == 2.0 and saved["sensors"]["shear_1"]["x_tip"] == pytest.approx(0.1e-3)
+        assert saved["sensors"]["rosette_1"]["fit_components"] == ["xy"]
+    finally:
+        v.on_close()
+    path = tmp_path / "sensors.h5"                    # and read back from a file
+    app_with_strain.data_manager.save_file(path)
+    app2 = app_from_file(path)
+    v = CZMFitterView(app2, 0, 2)
+    try:
+        assert v.gauge_combobox.get() == "rosette_1" and v.Gc.get() == 7.0 and v.fit_components() == ["xy"]
+        show(v, "shear_1")
+        assert v.Gc.get() == 2.0 and v.Cf.get() == 900.0 and positions(v) == pytest.approx([-1.2e-3, 0.1e-3, 0.8e-3])
+    finally:
+        v.on_close()
+    # a file saved before sensors were fitted apart: its one dict belongs to the sensor it names
+    del event["czm_parms"]["sensors"]
+    v = CZMFitterView(app_with_strain, 0, 2)
+    try:
+        assert v.gauge_combobox.get() == "rosette_1" and v.Gc.get() == 7.0
+        show(v, "shear_1")
+        assert v.Gc.get() == 7.0                     # nothing saved for it: starts from the sensor shown
     finally:
         v.on_close()
