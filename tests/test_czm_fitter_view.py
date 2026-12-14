@@ -940,7 +940,7 @@ def test_reference_defaults_to_fit_end(app_with_strain):
     v = CZMFitterView(app_with_strain, 0, 2)
     try:
         assert v.reference_var.get() == "fit end" and not v.to_background()
-        assert list(v.reference_box["values"]) == ["fit end", "background"]
+        assert list(v.reference_box["values"]) == ["fit end", "background", "rise onset", "first drop"]
         v.set_event(1)                                                       # a record in volts has no such choice
         assert not v.to_background() and not v.fit_frame.winfo_manager()
     finally:
@@ -1112,3 +1112,137 @@ def test_a_fit_to_the_filtered_trace_reopens_filtered(app_with_strain):
         assert again.filtering and again.filter_window.get() == 31 and again.filter_button["text"] == "Filter On"
     finally:
         again.on_close()
+
+
+def test_model_zero_at_the_rise_onset(app_with_strain, app_from_file, tmp_path):
+    """A record that is flat, then rises as the model does from an onset to a peak and falls: 'rise onset' gives
+    a model that is 0 before its onset, peaks at the tip line and follows the rise; it is saved and read back."""
+    from labquake_explorer.data.channels import channel_array, positions_table
+    from labquake_explorer.ui.views.czm_fitter_view import experiment_medium
+    from labquake_explorer.utils.cohesive_crack import CohesiveCrack
+    event = app_with_strain.data_manager.get_data("runs/[0]/events/[2]")
+    app_with_strain.data_manager.data["analysis"] = {"medium": dict(MEDIUM)}
+    m = experiment_medium(app_with_strain.data_manager.data)
+    t = np.arange(-2000, 2001) / 1e6
+    onset, tip = -3e-4, 0.0
+    _, sxy, _ = CohesiveCrack.delta_sigmas(-(t - tip) * TRUE["Cf"], TRUE["y"], TRUE["Xc"], TRUE["Cf"], m["C_s"], m["C_d"],
+                                           m["nu"], TRUE["Gc"], m["E"])
+    record = np.where(t < onset, 0.0, sxy - np.interp(onset, t, sxy))
+    names = ["shear_1_sigma_xy"]
+    event.pop("czm_parms", None)
+    event.pop("strain", None)
+    event["waveform"] = {"elsys": channel_array(record[None, :] / 1e6 + 2.0, names, unit="MPa", dtype=np.float64,
+                                                positions=positions_table(names, {names[0]: (100.0, 1.0, np.nan)}),
+                                                time=float(event["event_time"]) + t, sample_rate=1e6, block=2)}
+    v = CZMFitterView(app_with_strain, 0, 2)
+    try:
+        v.reference_var.set("rise onset")
+        v.Cf.set(TRUE["Cf"]), v.Xc.set(2 * TRUE["Xc"]), v.Gc.set(0.5 * TRUE["Gc"])
+        v.set_lines([-8e-4, tip, 2e-4])
+        v.x_onset = None
+        v.update_plot()
+        assert v.onset_mode() and v.to_background() and v.x_onset == pytest.approx(-8e-4)   # no onset yet: the window start
+        result = v.fit_parameters()
+        assert result is not None and result.success and result.fun < 1e-3 * result.initial_fun
+        assert v.x_onset == pytest.approx(onset, abs=2e-5)
+        assert v.Gc.get() == pytest.approx(TRUE["Gc"], rel=0.05) and v.Xc.get() == pytest.approx(TRUE["Xc"], rel=0.05)
+        model = drawn(v.axs[0], "CZM")
+        x = v.axs[0].get_lines()[[l.get_label() for l in v.axs[0].get_lines()].index("CZM")].get_xdata()
+        assert np.all(model[x < onset - 2e-6] == 0.0)                    # 0 before the onset
+        assert x[np.argmax(model)] == pytest.approx(tip, abs=5e-6)        # the peak at the tip line
+        v.save_parameters()
+        assert event["czm_parms"]["reference"] == "rise onset" and event["czm_parms"]["x_onset"] == pytest.approx(onset, abs=2e-5)
+    finally:
+        v.on_close()
+    path = tmp_path / "onset.h5"
+    app_with_strain.data_manager.save_file(path)
+    again = CZMFitterView(app_from_file(path), 0, 2)
+    try:
+        assert again.reference_var.get() == "rise onset" and again.x_onset == pytest.approx(onset, abs=2e-5)
+        assert again.Gc.get() == pytest.approx(TRUE["Gc"], rel=0.05)
+    finally:
+        again.on_close()
+
+
+def test_auto_with_the_rise_onset_puts_the_tip_where_the_fall_begins(app_with_strain):
+    event = app_with_strain.data_manager.get_data("runs/[0]/events/[2]")
+    add_stress_record(app_with_strain, event)
+    v = CZMFitterView(app_with_strain, 0, 2)
+    try:
+        v.reference_var.set("rise onset")
+        rise = v.rise_above_background(v.sensor_channels()["xy"])
+        assert rise["t_peak"] <= rise["t_shoulder"] < rise["t_back"]
+        result = v.auto_fit()
+        assert result is not None and result.success
+        assert sorted(positions(v))[1] == pytest.approx(rise["t_shoulder"])   # the tip held at the shoulder's end
+        assert v.x_onset is not None and sorted(positions(v))[0] <= v.x_onset < sorted(positions(v))[1]
+    finally:
+        v.on_close()
+
+
+def test_first_drop_fits_the_drop_down_to_its_pause(app_with_strain, app_from_file, tmp_path):
+    """A record that rises and falls as the model does, pauses, then keeps falling (a lasting drop the model does
+    not describe): 'first drop' Auto puts fit end at the pause, leaves the lasting drop out and finds Gc and Xc."""
+    from labquake_explorer.data.channels import channel_array, positions_table
+    from labquake_explorer.ui.views.czm_fitter_view import RISE_WEIGHT, experiment_medium
+    from labquake_explorer.utils.cohesive_crack import CohesiveCrack
+    event = app_with_strain.data_manager.get_data("runs/[0]/events/[2]")
+    app_with_strain.data_manager.data["analysis"] = {"medium": dict(MEDIUM)}
+    m = experiment_medium(app_with_strain.data_manager.data)
+    true = {"Cf": 1000.0, "y": 1e-3, "Xc": 0.04, "Gc": 2.0}
+    t = np.arange(-2000, 2001) / 1e6
+    _, sxy, _ = CohesiveCrack.delta_sigmas(-t * true["Cf"], true["y"], true["Xc"], true["Cf"], m["C_s"], m["C_d"],
+                                           m["nu"], true["Gc"], m["E"])
+    later = 1.2e-4                                                # the lasting drop starts here, after a pause
+    onset = -1e-4                                                 # flat ahead of the front, as a lab record
+    record = np.where(t < onset, 0.0, sxy - np.interp(onset, t, sxy)) - 2e9 * np.clip(t - later, 0.0, 2e-4)   # 2 kPa/us for 0.2 ms
+    names = ["shear_1_sigma_xy"]
+    event.pop("czm_parms", None)
+    event.pop("strain", None)
+    event["waveform"] = {"elsys": channel_array(record[None, :] / 1e6 + 2.0, names, unit="MPa", dtype=np.float64,
+                                                positions=positions_table(names, {names[0]: (100.0, 1.0, np.nan)}),
+                                                time=float(event["event_time"]) + t, sample_rate=1e6, block=2)}
+    v = CZMFitterView(app_with_strain, 0, 2)
+    try:
+        v.reference_var.set("first drop")
+        v.Cf.set(true["Cf"])
+        v.estimate_rupture_speed = lambda: true["Cf"]
+        drop = v.first_drop(v.sensor_channels()["xy"])
+        assert drop["t_peak"] == pytest.approx(0.0, abs=5e-6)
+        assert true["Xc"] / true["Cf"] < drop["t_pause"] <= later + 2e-5   # past the cohesive zone, at the pause
+        result = v.auto_fit()
+        assert result is not None and result.success
+        x_min, tip, x_max = sorted(positions(v))
+        assert x_max == pytest.approx(drop["t_pause"]) and x_min == pytest.approx(drop["t_peak"] - 30e-6)
+        assert tip == pytest.approx(0.0, abs=3e-6)
+        assert v.Xc.get() == pytest.approx(true["Xc"], rel=0.1) and v.Gc.get() == pytest.approx(true["Gc"], rel=0.2)
+        assert list(v.fit_weights([x_min, tip - 1e-6, tip, x_max], tip)) == [RISE_WEIGHT, RISE_WEIGHT, 1.0, 1.0]
+        assert "first drop =" in v.result_text()
+        v.save_parameters()
+        assert event["czm_parms"]["reference"] == "first drop"
+    finally:
+        v.on_close()
+    path = tmp_path / "drop.h5"
+    app_with_strain.data_manager.save_file(path)
+    again = CZMFitterView(app_from_file(path), 0, 2)
+    try:
+        assert again.reference_var.get() == "first drop" and again.drop_mode()
+        assert again.Xc.get() == pytest.approx(true["Xc"], rel=0.1)
+    finally:
+        again.on_close()
+
+
+def test_first_drop_auto_changes_nothing_without_a_pause(app_with_strain):
+    """A front whose stress falls without pausing: 'first drop' Auto says so and leaves the lines alone."""
+    event = app_with_strain.data_manager.get_data("runs/[0]/events/[2]")
+    add_stress_record(app_with_strain, event)
+    v = CZMFitterView(app_with_strain, 0, 2)
+    try:
+        v.reference_var.set("first drop")
+        before = positions(v)
+        v.first_drop = lambda channel: {"t_peak": 0.0, "t_steep": 1e-5, "t_pause": None, "drop": float("nan"),
+                                        "height": 1e5, "scatter": 1e3}
+        assert v.auto_fit() is None
+        assert positions(v) == before and "does not pause" in v.auto_note
+    finally:
+        v.on_close()

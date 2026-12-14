@@ -66,6 +66,31 @@ on that return, and fits the tip time together with Gc and Xc.  An
 experiment sets its default with ``analysis['czm']['reference']``; the
 choice is saved with the parameters.
 
+``rise onset``: the record and the fit window as with ``background``, but
+the model is 0 until a fitted onset (dotted line, saved as ``x_onset``) and
+rises from there.  The steady solution has a long tail ahead of the tip that
+a lab front does not show; held against a flat background it forces a narrow
+cohesive zone that chases the last few microseconds of the peak.  Without it
+the rise and the peak decide: ``Auto`` puts the tip where the record's peak
+ends and it starts to fall (``SHOULDER``), and the fit adjusts Gc, Xc and the
+onset with the tip held there, so the model's peak may stand above a
+filtered peak.
+
+``first drop``: the cohesive zone is read from the first drop after the
+peak, not from the rise.  Behind the front a lab fault keeps losing stress
+long after the cohesive zone has passed (a lasting drop the model does not
+describe); the cohesive zone is the first, fast drop, which ends where the
+stress pauses before falling further.  The fit window runs from
+``background end``, ``DROP_BEFORE`` ahead of the peak, through ``tip`` to
+``fit end`` at that pause; the samples ahead of the tip count with weight
+``RISE_WEIGHT``, those behind it fully.  Each component is shifted by the
+weighted mean of its misfit, so the model's zero is the level the drop
+pauses at.  ``Auto`` puts the tip on the peak and ``fit end`` on the pause
+(after the steepest part of the first drop, the first local maximum of the
+slope that comes back at least ``PAUSE_RECOVERY`` of the way to zero, within
+``PAUSE_SEARCH``), and fits Gc, Xc and the tip (within ``DROP_TIP_RANGE`` of
+the peak).  Auto changes nothing when there is no pause.
+
 Which model.  Below the Rayleigh speed the steady sub-Rayleigh solution
 (:class:`~labquake_explorer.utils.cohesive_crack.CohesiveCrack`); between
 the shear and longitudinal wave speeds the steady supershear solution with
@@ -120,10 +145,28 @@ STRESS_HINT = ("grey band: background, its mean is removed (drag its two edges) 
 BACKGROUND_HINT = ("grey band: background, its mean is removed from the data and from the model (drag its two edges)   |   "
                    "red band: fit window, from 'background end' through 'tip' to 'fit end': put 'fit end' where the "
                    "trace falls back to the background, what lies below it is not the cohesive zone")
+ONSET_HINT = ("grey band: background, its mean is removed from the record (drag its two edges)   |   red band: fit window, "
+              "'background end' to 'fit end'   |   black: the model, 0 until the fitted rise onset (dotted) and rising from "
+              "there to its peak at 'tip', where the record starts to fall")
 # where the model's zero of sigma_xy is taken in a stress record:
 #   'fit end'    the residual level behind the front, read at the fit-end line; the fit window is tip .. fit end
 #   'background' the level before the front (the background window); the fit window is background end .. fit end
-REFERENCES = ("fit end", "background")
+#   'rise onset' as 'background' for the record and the window, but the model is 0 until a fitted onset and
+#                rises from there: the steady solution's long tail ahead of the tip, which a lab front does not
+#                show, is left out, so the rise and the peak at the tip set the parameters
+#   'first drop' the first drop after the peak, down to where it pauses: the model's zero is the level it
+#                pauses at (each component shifted by its weighted mean misfit); the rise counts less
+REFERENCES = ("fit end", "background", "rise onset", "first drop")
+DROP_BEFORE = 30e-6                                               # 'first drop': the window starts this long before the peak
+RISE_WEIGHT = 0.3                                                 # ... where the samples ahead of the tip count this much
+DROP_TIP_RANGE = 10e-6                                            # ... the fit moves the tip by at most this much
+PAUSE_SEARCH = 150e-6                                             # ... the pause is looked for this long after the steepest fall
+PAUSE_RECOVERY = 0.25                                             # ... where the slope comes back this part of the way to 0
+DROP_SMOOTHING = 25e-6                                            # ... on the trace smoothed twice (and differentiated) over this
+SHOULDER = 0.95                                                   # Auto's tip: the record still this close to its peak
+DROP_HINT = ("grey band: background, its mean is removed from the record (drag its two edges)   |   red band: fit window, "
+             "from 'background end' (ahead of the peak, counted less) through 'tip' to 'fit end', where the first drop "
+             "pauses   |   black: the model, shifted onto each trace over the window")
 REFERENCE_SETTING = ("czm", "reference")                           # analysis['czm']['reference']: an experiment's default
 # which cohesive-zone solution a stress record is compared with:
 #   'auto'          the one that exists at Cf: sub-Rayleigh below C_R, supershear between C_s and C_d
@@ -191,6 +234,7 @@ class CZMFitterView(EventView):
         self._opened = False            # True once the first event is shown: later events keep the channel in use
         self.sensor_states = {}         # stress records: {sensor: its parameters and lines}, of every sensor but the one shown
         self.cf_source = ""             # where Auto took Cf from (saved as Cf_source)
+        self.x_onset = None             # 'rise onset' zero: the time the model starts to rise (fitted)
         self.shown_sensor = ""          # the sensor whose state the window holds
         self.x_lim_min, self.x_lim_max = -0.1, 0.1
         self.line_positions = []
@@ -408,6 +452,7 @@ class CZMFitterView(EventView):
         self.x_base = None
         self.auto_note = ""
         self.cf_source = ""
+        self.x_onset = None
         self.hint_var.set(STRESS_HINT if self.stress_mode else "")
         self.result_var.set("")
         if self.stress_mode and not self._opened:            # the experiment's default; later events keep the choice
@@ -477,6 +522,10 @@ class CZMFitterView(EventView):
             self.model_var.set(saved)
         source = params.get('Cf_source', "")
         self.cf_source = source.decode() if isinstance(source, bytes) else str(source)
+        try:
+            self.x_onset = float(params['x_onset']) if params.get('x_onset') is not None else None
+        except (TypeError, ValueError):
+            self.x_onset = None
         if params.get('filter_window') is not None:          # fitted to the filtered trace: show it so again
             self.filter_window.set(int(params['filter_window']))
             self.set_filtering(True)
@@ -753,17 +802,45 @@ class CZMFitterView(EventView):
         return slice(max(index - half, 0), index + half + 1)
 
     def to_background(self) -> bool:
-        """True when the model's zero is the level before the front (``Model
-        zero: background``), False when it is the residual level at fit end."""
-        return self.stress_mode and self.reference_var.get() == "background"
+        """True when the record's zero is the level before the front and the fit
+        window runs from background end (``Model zero: background`` or ``rise
+        onset``), False when the model's zero is the residual level at fit end."""
+        return self.stress_mode and self.reference_var.get() in ("background", "rise onset")
+
+    def onset_mode(self) -> bool:
+        """True with ``Model zero: rise onset`` (the model is 0 until :attr:`x_onset`)."""
+        return self.stress_mode and self.reference_var.get() == "rise onset"
+
+    def drop_mode(self) -> bool:
+        """True with ``Model zero: first drop`` (the fit window ends where the first drop pauses)."""
+        return self.stress_mode and self.reference_var.get() == "first drop"
+
+    def fit_weights(self, t_fit, tip) -> np.ndarray:
+        """The weight of each sample of the fit window: ``RISE_WEIGHT`` ahead of
+        the tip with ``Model zero: first drop``, 1 otherwise."""
+        t_fit = np.asarray(t_fit, dtype=float)
+        if self.drop_mode():
+            return np.where(t_fit < tip, RISE_WEIGHT, 1.0)
+        return np.ones_like(t_fit)
+
+    def from_onset(self, t, model: dict, onset) -> dict:
+        """The model components 0 before ``onset`` and minus their value there
+        after it; unchanged without an onset."""
+        if onset is None:
+            return model
+        out = {}
+        for c, values in model.items():
+            at = np.interp(float(onset), t, values) if np.all(np.diff(t) > 0) else values[int(np.argmin(np.abs(t - onset)))]
+            out[c] = np.where(t < onset, 0.0, values - at)
+        return out
 
     def fit_mask(self, t, positions) -> np.ndarray:
         """The samples of the fit window of a stress record: tip .. fit end, or
         background end .. fit end when the model's zero is the background."""
         x_min, x_tip, x_max = sorted(positions)
-        return (t >= (x_min if self.to_background() else x_tip)) & (t <= x_max)
+        return (t >= (x_min if self.to_background() or self.drop_mode() else x_tip)) & (t <= x_max)
 
-    def referenced(self, component, measured, model, base, fit, i_max):
+    def referenced(self, component, measured, model, base, fit, i_max, weights=None):
         """A stress component and its model on the levels they are compared on.
 
         The measured trace minus its background (mean over ``base``).  The
@@ -773,6 +850,13 @@ class CZMFitterView(EventView):
         x_max, over :meth:`level_window`); with the zero at the background,
         minus its own background like the others, never shifted."""
         data = measured - float(np.mean(measured[base]))
+        if self.drop_mode() and np.any(fit):               # every component onto the trace over the window
+            w = np.ones(int(np.sum(fit))) if weights is None else np.asarray(weights, dtype=float)
+            ok = np.isfinite(model[fit])
+            if not ok.any():
+                return data, model
+            offset = float(np.sum((w * (data[fit] - model[fit]))[ok]) / np.sum(w[ok]))
+            return data, model + offset
         if component == "xy" and not self.to_background():
             window = fit if np.any(fit) else self.level_window(i_max)
             return data, model - float(np.mean(model[window])) + float(np.mean(data[window]))
@@ -895,7 +979,9 @@ class CZMFitterView(EventView):
             base = self.baseline_mask(t, line_positions)
             fit = self.fit_mask(t, line_positions)
             i_max = int(np.argmin(np.abs(t - x_max)))
-            self.hint_var.set(BACKGROUND_HINT if self.to_background() else STRESS_HINT)
+            self.hint_var.set(DROP_HINT if self.drop_mode() else ONSET_HINT if self.onset_mode() else
+                              BACKGROUND_HINT if self.to_background() else STRESS_HINT)
+            weights = self.fit_weights(t[fit], x_tip)
         else:
             # Exy is zeroed at x_max (the level behind the front), Eyy at x_min (before it arrives)
             x_tip = line_positions[1]
@@ -903,12 +989,16 @@ class CZMFitterView(EventView):
             idx_zero["xx"] = idx_zero["yy"] = int(np.argmin(np.abs(t - line_positions[0])))
         with np.errstate(all="ignore"):
             model = self._model_components(t, x_tip, self.Xc.get(), self.Gc.get())
+            if self.onset_mode():
+                if self.x_onset is None or not x_min <= self.x_onset < x_tip:
+                    self.x_onset = float(x_min)               # no onset yet (or outside the window): the window start
+                model = self.from_onset(t, model, self.x_onset)
         for ax, (component, channel) in zip(self.axs, self.panels()):
             label = f"sigma_{component}" if self.stress_mode else f"E{component}"
             if channel is not None:
                 measured = self._strain(channel)
                 if self.stress_mode:
-                    data, curve = self.referenced(component, measured, model[component], base, fit, i_max)
+                    data, curve = self.referenced(component, measured, model[component], base, fit, i_max, weights)
                 else:
                     zero = idx_zero[component]
                     data, curve = measured - measured[zero], model[component] - model[component][zero]
@@ -923,7 +1013,7 @@ class CZMFitterView(EventView):
                 if self.stress_mode and fit.any():         # the model counts inside the fit window: faint outside it
                     ax.plot(t, curve * scale, **MODEL_OUTSIDE_STYLE)
                     ax.plot(t[fit], curve[fit] * scale, label='CZM', **MODEL_STYLE)
-                    if self.to_background():               # show what is fitted: the drop below the background
+                    if self.to_background() or self.drop_mode():   # show what is fitted: the drop below the background
                         inside = np.concatenate([data[fit], curve[fit][np.isfinite(curve[fit])]]) * scale   # is not
                         low, high = float(inside.min()), float(inside.max())
                         span = max(high - low, 1e-9)
@@ -943,8 +1033,11 @@ class CZMFitterView(EventView):
             start, end = self.baseline_window(t, line_positions)
             for ax in self.axs:                            # the background window (grey) with its movable start,
                 ax.axvspan(start, end, color='0.85', alpha=0.6, zorder=0)        # and the fit window (red)
-                ax.axvspan(x_min if self.to_background() else x_tip, x_max, color='crimson', alpha=0.08, zorder=0)
+                ax.axvspan(x_min if self.to_background() or self.drop_mode() else x_tip, x_max, color='crimson',
+                           alpha=0.08, zorder=0)
                 self.base_lines.append(ax.axvline(x=start, color='0.35', linestyle=':'))
+                if self.onset_mode() and self.x_onset is not None:
+                    ax.axvline(x=self.x_onset, color='crimson', linestyle=':', linewidth=1.0, alpha=0.8, zorder=1)
             top = self.axs[0]                              # the lines' names, along the top of the top panel
             named = [(start, "background start", "left", "0.35")]
             named += [(x, name, "left" if name == "fit end" else "right", style["color"])
@@ -1085,11 +1178,38 @@ class CZMFitterView(EventView):
 
         shifted = not self.to_background()
 
+        onset_mode = self.onset_mode()
+
+        if self.drop_mode():
+            def objective(params):
+                """Each component shifted by its weighted mean misfit; a third value moves the tip."""
+                Gc, Xc = params[:2]
+                tip = params[2] if len(params) > 2 else t1
+                w = self.fit_weights(t_fit, tip)
+                with np.errstate(all="ignore"):
+                    model = self._model_components(t_fit, tip, Xc, Gc)
+                total = 0.0
+                for component in components:
+                    r = (targets[component] - model[component]) * 1e-3              # Pa -> kPa
+                    r = r - np.sum(w * r) / np.sum(w)
+                    total += float(np.sum(w * r ** 2))
+                return total
+
+            objective.n_values = n * len(components)
+            return objective
+
         def objective(params):
             Gc, Xc = params[:2]
-            tip = params[2] if len(params) > 2 else t1     # a third value moves the tip (Auto, background zero)
+            if onset_mode:                                 # a third value is the rise onset; the tip stays at its line
+                tip = t1
+                onset = params[2] if len(params) > 2 else (self.x_onset if self.x_onset is not None else t0)
+            else:
+                tip = params[2] if len(params) > 2 else t1     # a third value moves the tip (Auto, background zero)
             with np.errstate(all="ignore"):
                 model = self._model_components(t_model, tip, Xc, Gc)
+                if onset_mode:
+                    model = {c: np.where(t_model < onset, 0.0, v - np.interp(onset, t_fit, v[:n]))
+                             for c, v in model.items()}
             total = 0.0
             for component in components:
                 values = model[component]
@@ -1127,12 +1247,16 @@ class CZMFitterView(EventView):
         if not np.isfinite(value):
             return "no model at these parameters"
         rms = np.sqrt(value / objective.n_values) * 1e-3                           # kPa -> MPa
-        window = (t2 - t0) if self.to_background() else (t2 - t1)
+        window = (t2 - t0) if self.to_background() or self.drop_mode() else (t2 - t1)
         text = (f"fit window {1e6 * window:.0f} us, {', '.join(components)}:  misfit (rms) {rms:.3f} MPa"
                 f"   |   tau_p = {self.fit_context().get('tau_p', float('nan')) / 1e6:.2f} MPa")
         if "xy" in components:
             xy = self._strain(self.sensor_channels()["xy"])
-            if self.to_background():                        # how far sigma_xy rises above its background in the window
+            if self.drop_mode():                            # the first drop: peak to pause, on the smoothed trace
+                smooth = signal.savgol_filter(xy, min(51, xy.size - 1 - (xy.size % 2 == 0)), 2) if xy.size > 53 else xy
+                first, last = (int(np.argmin(np.abs(t - x))) for x in (t1, t2))
+                text += f"   |   first drop = {(smooth[first] - smooth[last]) / 1e6:.3f} MPa"
+            elif self.to_background():                      # how far sigma_xy rises above its background in the window
                 smooth = signal.savgol_filter(xy, min(31, xy.size - 1 - (xy.size % 2 == 0)), 2) if xy.size > 33 else xy
                 above = float(np.max(smooth[mask]) - np.mean(xy[self.baseline_mask(t, [t0, t1, t2])]))
                 text += f"   |   peak above the background = {above / 1e6:.3f} MPa"
@@ -1163,6 +1287,10 @@ class CZMFitterView(EventView):
         objective = self.build_fit_objective()
         if objective is None:
             return None
+        if self.onset_mode():
+            return self.fit_with_onset(objective)
+        if self.drop_mode():
+            return self.fit_with_drop(objective)
         if self.stress_mode and tip_range > 0:
             return self.fit_with_tip(objective, float(tip_range))
 
@@ -1192,6 +1320,77 @@ class CZMFitterView(EventView):
             print(f"Fitted parameters: Gc={result.x[0]:.2e}, Xc={result.x[1]:.2f}")
         else:
             print("Fitting failed:", result.message)
+        return result
+
+    def fit_with_onset(self, objective):
+        """The fit with ``Model zero: rise onset``: log Gc, log Xc and the onset
+        (between background end and the tip) from several starting points, the
+        tip held at its line."""
+        t0, t1, _ = sorted(self.current_line_positions())
+        start_onset = self.x_onset if self.x_onset is not None and t0 <= self.x_onset < t1 else t0
+        start = objective([max(self.Gc.get(), 1e-6), max(self.Xc.get(), 1e-6), start_onset])
+        if not np.isfinite(start):
+            print("No fit: the model has no value at these parameters")
+            return None
+        bounds = [tuple(np.log(b)) for b in STRESS_BOUNDS]
+
+        def cost(u):
+            if not (bounds[0][0] <= u[0] <= bounds[0][1] and bounds[1][0] <= u[1] <= bounds[1][1] and t0 <= u[2] < t1):
+                return np.inf
+            value = objective([np.exp(u[0]), np.exp(u[1]), u[2]])
+            return value if np.isfinite(value) else np.inf
+
+        span = t1 - t0
+        guesses = [(np.log(max(self.Gc.get(), 1e-6)), np.log(max(self.Xc.get(), 1e-6)), start_onset)]
+        guesses += [(np.log(max(self.Gc.get(), 1e-6)) + dg, np.log(max(self.Xc.get(), 1e-6)) + dx, t0 + f * span)
+                    for dg in (-1.5, 0.0, 1.5) for dx in (-1.0, 0.5) for f in (0.05, 0.5)]
+        best = min((optimize.minimize(cost, g, method='Nelder-Mead',
+                                      options={"xatol": 1e-7, "fatol": max(1e-9 * start, 1e-12), "maxiter": 3000})
+                    for g in guesses), key=lambda r: r.fun)
+        result = optimize.OptimizeResult(x=np.array([np.exp(best.x[0]), np.exp(best.x[1]), best.x[2]]), fun=float(best.fun),
+                                         success=bool(np.isfinite(best.fun) and best.fun <= start),
+                                         message="Gc, Xc and the rise onset fitted", initial_fun=start)
+        if result.success:
+            self.Gc.set(float(result.x[0])), self.Xc.set(float(result.x[1]))
+            self.x_onset = float(result.x[2])
+            self.update_plot()
+            print(f"Fitted parameters: Gc={result.x[0]:.2e}, Xc={result.x[1]:.3g}, rise onset at {result.x[2]:.6f} s")
+        return result
+
+    def fit_with_drop(self, objective):
+        """The fit with ``Model zero: first drop``: log Gc, log Xc and the tip
+        (within ``DROP_TIP_RANGE`` of its line) from several starting points."""
+        positions = self.current_line_positions()
+        order = np.argsort(positions, kind="stable")
+        tip_index, tip0 = int(order[1]), float(sorted(positions)[1])
+        g0, x0 = np.log(max(self.Gc.get(), 1e-6)), np.log(max(self.Xc.get(), 1e-6))
+        start = objective([np.exp(g0), np.exp(x0), tip0])
+        if not np.isfinite(start):
+            print("No fit: the model has no value at these parameters")
+            return None
+        bounds = [tuple(np.log(b)) for b in STRESS_BOUNDS]
+
+        def cost(u):
+            if not (bounds[0][0] <= u[0] <= bounds[0][1] and bounds[1][0] <= u[1] <= bounds[1][1]
+                    and abs(u[2] - tip0) <= DROP_TIP_RANGE):
+                return np.inf
+            value = objective([np.exp(u[0]), np.exp(u[1]), u[2]])
+            return value if np.isfinite(value) else np.inf
+
+        guesses = [(g0 + dg, x0 + dx, tip0 + f * DROP_TIP_RANGE)
+                   for dg in (-2.0, 0.0, 2.0) for dx in (-1.0, 0.0, 1.0) for f in (-0.5, 0.0, 0.5)]
+        best = min((optimize.minimize(cost, g, method='Nelder-Mead',
+                                      options={"xatol": 1e-8, "fatol": max(1e-10 * start, 1e-12), "maxiter": 2000})
+                    for g in guesses), key=lambda r: r.fun)
+        result = optimize.OptimizeResult(x=np.array([np.exp(best.x[0]), np.exp(best.x[1]), best.x[2]]), fun=float(best.fun),
+                                         success=bool(np.isfinite(best.fun) and best.fun <= start),
+                                         message="Gc, Xc and the tip fitted", initial_fun=start)
+        if result.success:
+            self.Gc.set(float(result.x[0])), self.Xc.set(float(result.x[1]))
+            positions[tip_index] = float(result.x[2])
+            self.set_lines(positions)
+            self.update_plot()
+            print(f"Fitted parameters: Gc={result.x[0]:.2e}, Xc={result.x[1]:.3g}, tip at {result.x[2]:.6f} s")
         return result
 
     def fit_with_tip(self, objective, tip_range: float):
@@ -1419,7 +1618,9 @@ class CZMFitterView(EventView):
         ``scatter`` is the standard deviation there), ``t_rise`` (when it last
         left that level before the peak) and ``t_back`` (when it first returns
         to it afterwards; None when it does not within 0.5 ms).  Leaving and
-        returning are taken at 5 % of the height.  None for a record too short."""
+        returning are taken at 5 % of the height.  ``t_shoulder``: the last time
+        from the peak on that the trace is still within ``SHOULDER`` of its
+        height, where its fall begins.  None for a record too short."""
         looked = self.smoothed_changes(channel)
         if looked is None:
             return None
@@ -1436,9 +1637,84 @@ class CZMFitterView(EventView):
         at_level = smooth <= level + 0.05 * height
         before = np.flatnonzero(at_level[:i_peak])
         after = np.flatnonzero(at_level[i_peak: i_peak + int(round(500e-6 * fs))])
+        end = i_peak + (after[0] if after.size else int(round(500e-6 * fs)))
+        shoulder = np.flatnonzero(smooth[i_peak:end + 1] >= level + SHOULDER * height)
         return {"t_peak": float(t[i_peak]), "height": height, "level": level, "scatter": scatter,
                 "t_rise": float(t[before[-1]]) if before.size else float(t[max(i_peak - near, 0)]),
-                "t_back": float(t[i_peak + after[0]]) if after.size else None}
+                "t_back": float(t[i_peak + after[0]]) if after.size else None,
+                "t_shoulder": float(t[min(i_peak + int(shoulder[-1]), t.size - 1)]) if shoulder.size else float(t[i_peak])}
+
+    def first_drop(self, channel) -> dict | None:
+        """The first drop after the peak of one channel of a stress record,
+        on the trace smoothed twice over ``DROP_SMOOTHING``: ``t_peak`` (the maximum
+        within 15 us of :meth:`rise_above_background`'s), ``t_steep`` (the
+        steepest fall in the 60 us after it), ``t_pause`` (after that, the
+        first local maximum of the slope that comes back ``PAUSE_RECOVERY`` of
+        the way to zero within ``PAUSE_SEARCH``; None when there is none) and
+        ``drop`` (peak minus the level at the pause, Pa), with the rise's
+        ``height`` and ``scatter``.  None for a record too short."""
+        rise = self.rise_above_background(channel)
+        if rise is None:
+            return None
+        t = self._time()
+        dt = float(np.median(np.diff(t)))
+        raw = np.asarray(waveform_data(self.strain_block(self.event))[channel], dtype=float) * self.stress_scale
+        n = max(int(round(DROP_SMOOTHING / dt)) | 1, 5)
+        if raw.size <= n + 2:
+            return None
+        once = signal.savgol_filter(raw, n, 2)                # twice: once leaves wiggles in the slope that
+        smooth = signal.savgol_filter(once, n, 2)              # pass for pauses a few us after the steepest fall
+        slope = signal.savgol_filter(once, n, 2, deriv=1) / dt
+        i0 = int(np.argmin(np.abs(t - rise["t_peak"])))
+        k = int(round(15e-6 / dt))
+        lo = max(i0 - k, 0)
+        i_peak = lo + int(np.argmax(smooth[lo: i0 + k + 1]))
+        i_steep = i_peak + int(np.argmin(slope[i_peak: i_peak + int(round(60e-6 / dt)) + 1]))
+        end = min(i_steep + int(round(PAUSE_SEARCH / dt)), slope.size - 1)
+        i_pause = None
+        for j in signal.find_peaks(slope[i_steep: end + 1])[0]:
+            if slope[i_steep + j] - slope[i_steep] >= PAUSE_RECOVERY * abs(slope[i_steep]):
+                i_pause = i_steep + int(j)
+                break
+        return {"t_peak": float(t[i_peak]), "t_steep": float(t[i_steep]),
+                "t_pause": float(t[i_pause]) if i_pause is not None else None,
+                "drop": float(smooth[i_peak] - smooth[i_pause]) if i_pause is not None else float("nan"),
+                "height": rise["height"], "scatter": rise["scatter"]}
+
+    def auto_fit_first_drop(self, drop, Cf):
+        """``Auto`` with ``Model zero: first drop``: the tip on the peak,
+        ``fit end`` where the first drop pauses, ``background end``
+        ``DROP_BEFORE`` ahead of the peak; Xc as the distance the front covers
+        during the drop and Gc as the value whose peak strength is its size;
+        then the fit, which also moves the tip.  Tries the other side of the
+        fault when sigma_xx or sigma_yy are ticked."""
+        t = self._time()
+        tip, end = drop["t_peak"], drop["t_pause"]
+        left = max(tip - DROP_BEFORE, float(t[0]))
+        self.x_base = None                                    # the background window: record start .. left line
+        self.set_lines([left, tip, end])
+        Xc = max(Cf * (end - tip), 1e-6)
+        Gc = cohesive_gamma(max(drop["drop"], 1e-3), Xc, Cf, self.C_s, self.C_d, self.nu, self.E)
+        self.Xc.set(float(Xc))
+        self.Gc.set(float(Gc) if np.isfinite(Gc) and Gc > 0 else 1.0)
+        span = end - left
+        self.axs[0].set_xlim(max(left - 2 * span, float(t[0])), min(end + 2 * span, float(t[-1])))
+        self.update_plot()
+        print(f"Auto: Cf={Cf:.0f} m/s, peak at {tip:.6f} s, first drop of {drop['drop'] / 1e6:.3f} MPa pausing "
+              f"{(end - tip) * 1e6:.0f} us later; start Xc={self.Xc.get():.3g} m, Gc={self.Gc.get():.3g} J/m^2")
+        start = (self.Gc.get(), self.Xc.get(), self.current_line_positions())
+        result = self.fit_parameters()
+        if result is not None and set(self.fit_components()) & {"xx", "yy"}:
+            first = (result, self.y.get(), self.Gc.get(), self.Xc.get(), self.current_line_positions())
+            self.y.set(-first[1]), self.Gc.set(start[0]), self.Xc.set(start[1]), self.set_lines(start[2])
+            other = self.fit_parameters()
+            if other is None or not other.fun < first[0].fun:
+                self.y.set(first[1]), self.Gc.set(first[2]), self.Xc.set(first[3]), self.set_lines(first[4])
+                self.update_plot()
+                result = first[0]
+            else:
+                result = other
+        return result
 
     def auto_fit_above_background(self, rise, Cf):
         """``Auto`` with the model's zero at the background: the tip on the
@@ -1452,6 +1728,8 @@ class CZMFitterView(EventView):
         t = self._time()
         dt = float(np.median(np.diff(t)))
         tip = rise["t_peak"]
+        if self.onset_mode() and rise.get("t_shoulder") is not None:
+            tip = rise["t_shoulder"]                          # the peak's end: where the record starts to fall
         fall = (rise["t_back"] - tip) if rise["t_back"] is not None else max(tip - rise["t_rise"], 20 * dt)
         fall = max(fall, 5 * dt)
         end = min(tip + fall, float(t[-1]))
@@ -1467,6 +1745,7 @@ class CZMFitterView(EventView):
         print(f"Auto: Cf={Cf:.0f} m/s, peak at {tip:.6f} s, {rise['height'] / 1e6:.3f} MPa above the background, back "
               f"to it after {fall * 1e6:.0f} us; start Xc={self.Xc.get():.3g} m, Gc={self.Gc.get():.3g} J/m^2")
         start = (self.Gc.get(), self.Xc.get(), self.current_line_positions())
+        self.x_onset = None                                   # fitted afresh (from the window start)
         result = self.fit_parameters(tip_range=fall)
         if result is not None and set(self.fit_components()) & {"xx", "yy"}:
             first = (result, self.y.get(), self.Gc.get(), self.Xc.get(), self.current_line_positions())
@@ -1575,6 +1854,15 @@ class CZMFitterView(EventView):
             self.result_var.set(self.result_text())
             return None
         t = self._time()
+        drop = self.first_drop(self.sensor_channels()["xy"]) if self.drop_mode() else None
+        if self.drop_mode() and (drop is None or drop["t_pause"] is None or not drop["drop"] > 4 * drop["scatter"]):
+            what = ("the record is too short" if drop is None else "the stress does not pause after its first drop"
+                    if drop["t_pause"] is None else
+                    f"its first drop is {drop['drop'] / 1e6:.3f} MPa against a scatter of {drop['scatter'] / 1e6:.3f} MPa")
+            self.auto_note = f"Auto: no first drop to fit on {name} ({what}); nothing changed"
+            print(self.auto_note)
+            self.result_var.set(self.result_text())
+            return None
         rise = self.rise_above_background(self.sensor_channels()["xy"]) if self.to_background() else None
         if self.to_background() and (rise is None or rise["height"] < 4 * rise["scatter"] or rise["height"] <= 0):
             what = ("the record is too short" if rise is None else
@@ -1591,6 +1879,8 @@ class CZMFitterView(EventView):
         else:
             self.auto_note = f"Auto: {self.cf_source} give {speed:.0f} m/s" + (f"; {why}" if why else "")
         self.Cf.set(float(Cf))
+        if drop is not None:
+            return self.auto_fit_first_drop(drop, Cf)
         if rise is not None:
             return self.auto_fit_above_background(rise, Cf)
         tip, end = found["t_peak"], found["t_end"]
@@ -1659,6 +1949,8 @@ class CZMFitterView(EventView):
             context["fit_components"] = self.fit_components()
         if self.cf_source:
             context["Cf_source"] = self.cf_source
+        if self.onset_mode() and self.x_onset is not None:
+            context["x_onset"] = float(self.x_onset)
         regime = rupture_regime(self.Cf.get(), self.C_s, self.C_d)
         if regime:
             context["model"] = regime
